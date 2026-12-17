@@ -1,24 +1,286 @@
 <script>
-window.MathJax = {
-  tex: {
-    inlineMath: [['$', '$'], ['\\(', '\\)']],
-    displayMath: [['$$', '$$'], ['\\[', '\\]']]
-  },
-  options: {
-    renderActions: {
-      findScript: [10, function (doc) {
-        for (const node of document.querySelectorAll('script[type^="math/tex"]')) {
-          const display = !!node.type.match(/; *mode=display/);
-          const math = new doc.options.MathItem(node.textContent, doc.inputJax[0], display);
-          const text = document.createTextNode('');
-          node.parentNode.replaceChild(text, node);
-          math.start = {node: text, delim: '', n: 0};
-          math.end = {node: text, delim: '', n: 0};
-          doc.math.push(math);
+(function () {
+  function restoreUnderscores(root) {
+    const ems = Array.from(root.querySelectorAll('em')).reverse();
+    for (const em of ems) {
+      if (em.closest('code, pre, script, style')) continue;
+      const prev = em.previousSibling && em.previousSibling.nodeType === 3 ? em.previousSibling.nodeValue.slice(-1) : '';
+      const next = em.nextSibling && em.nextSibling.nodeType === 3 ? em.nextSibling.nodeValue.slice(0, 1) : '';
+      const txt = em.textContent;
+      if (/[A-Za-z0-9\\})]/.test(prev) || /[A-Za-z0-9\\{(]/.test(next) || /[\\{}^=]/.test(txt)) {
+        const p = em.parentNode;
+        p.insertBefore(document.createTextNode('_'), em);
+        while (em.firstChild) p.insertBefore(em.firstChild, em);
+        p.insertBefore(document.createTextNode('_'), em);
+        p.removeChild(em);
+      }
+    }
+    root.normalize();
+  }
+
+  function splitCells(row) {
+    const s = row.trim().replace(/^\|/, '').replace(/\|$/, '');
+    const out = [];
+    let cur = '', esc = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '|' && !esc) { out.push(cur.trim()); cur = ''; }
+      else { cur += ch; esc = (ch === '\\' && !esc); }
+    }
+    out.push(cur.trim());
+    return out;
+  }
+
+  function repairTables(root) {
+    const isSep = s => /^\|(?:\s*:?[-—–]+:?\s*\|)+\s*$/.test(s.trim());
+    for (const p of Array.from(root.querySelectorAll('p'))) {
+      if (!/\|\s*(?:[:\-—–]+\s*\|){2,}/.test(p.textContent)) continue;
+      let html = p.innerHTML.replace(/<br\s*\/?>/gi, '\n');
+      if (!/\n\s*\|/.test(html)) html = html.replace(/\|\s+\|/g, '|\n|');
+      const rawLines = html.split('\n');
+      const lines = [];
+      for (const l of rawLines) lines.push(l);
+
+      const sepIdx = lines.findIndex(isSep);
+      if (sepIdx < 1) continue;
+
+      // Split leading prose glued to the header row
+      let pre = lines.slice(0, sepIdx - 1);
+      let hdr = lines[sepIdx - 1];
+      if (!hdr.trim().startsWith('|')) {
+        const fp = hdr.indexOf('|');
+        if (fp > 0) { pre.push(hdr.slice(0, fp).trim()); hdr = hdr.slice(fp); }
+      }
+
+      // Collect body rows and split trailing prose glued to the last row
+      const body = [];
+      let end = sepIdx + 1;
+      const post = [];
+      while (end < lines.length && lines[end].trim().startsWith('|')) {
+        let row = lines[end];
+        if (!row.trim().endsWith('|')) {
+          const lp = row.lastIndexOf('|');
+          post.push(row.slice(lp + 1).trim());
+          row = row.slice(0, lp + 1);
+          body.push(row);
+          end++;
+          break;
         }
-      }, '']
+        body.push(row);
+        end++;
+      }
+      while (end < lines.length) post.push(lines[end++]);
+
+      const frag = document.createDocumentFragment();
+      for (const line of pre) {
+        if (!line.trim()) continue;
+        const el = document.createElement('p');
+        el.innerHTML = line;
+        frag.appendChild(el);
+      }
+
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      for (const c of splitCells(hdr)) {
+        const th = document.createElement('th');
+        th.innerHTML = c;
+        htr.appendChild(th);
+      }
+      thead.appendChild(htr);
+      table.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const r of body) {
+        const tr = document.createElement('tr');
+        for (const c of splitCells(r)) {
+          const td = document.createElement('td');
+          td.innerHTML = c;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      frag.appendChild(table);
+
+      for (const line of post) {
+        if (!line.trim()) continue;
+        const el = document.createElement('p');
+        el.innerHTML = line;
+        frag.appendChild(el);
+      }
+
+      p.parentNode.replaceChild(frag, p);
     }
   }
-};
+
+  function tokenize(str) {
+    const out = [];
+    let i = 0, n = str.length;
+    while (i < n) {
+      if (/\s/.test(str[i])) {
+        let j = i; while (j < n && /\s/.test(str[j])) j++;
+        out.push({ text: str.slice(i, j), kind: 'S' });
+        i = j; continue;
+      }
+      if (str[i] === '—') { out.push({ text: '—', kind: 'X' }); i++; continue; }
+      let j = i, depth = 0;
+      while (j < n) {
+        const ch = str[j];
+        if (ch === '{' && str[j - 1] !== '\\') depth++;
+        else if (ch === '}' && str[j - 1] !== '\\' && depth > 0) depth--;
+        else if (depth === 0 && (/\s/.test(ch) || ch === '—')) break;
+        else if (depth === 0 && ch === '\\' && j > i && /[A-Za-z]{2,}-$/.test(str.slice(i, j))) break;
+        j++;
+      }
+      out.push({ text: str.slice(i, j), kind: null });
+      i = j;
+    }
+    return out;
+  }
+
+  function isBalanced(s) {
+    let d = 0;
+    for (const ch of s) {
+      if (ch === '(') d++;
+      else if (ch === ')') { d--; if (d < 0) return false; }
+    }
+    return d === 0;
+  }
+
+  function wrapSegment(str) {
+    if (!/[\\^_]/.test(str)) return str;
+    const isTrigger = t =>
+      /\\(?:[A-Za-z]+|[,;:!])/.test(t) ||
+      /[A-Za-z0-9)\]}]\^/.test(t) ||
+      /(?:^|[^A-Za-z0-9_])[A-Za-z]_(?:\{|[A-Za-z0-9]{1,2}(?:[^A-Za-z0-9_]|$))/.test(t);
+    const isOp = t => /^[=+\-/<>~≈±×·≤≥≃→]+$/.test(t);
+    const isWeak = t =>
+      /^[(\[]?[<>~≈±\-]?\d+(?:\.\d+)?(?:\(\d+\))?[)\],.;:]*$/.test(t) ||
+      /^[(\[]?[A-Za-z]\([A-Za-z0-9,+\-]{1,4}\)[)\],.;:]*$/.test(t) ||
+      /^[(\[]?[A-Za-z][)\],.;:]*$/.test(t);
+
+    const toks = tokenize(str);
+    for (const tk of toks) {
+      if (tk.kind) continue;
+      if (isTrigger(tk.text)) tk.kind = 'T';
+      else if (isOp(tk.text)) tk.kind = 'O';
+      else if (isWeak(tk.text)) tk.kind = 'W';
+      else tk.kind = 'X';
+    }
+    // Keep bare English words "a", "A", "I" out of math unless beside an operator
+    for (let i = 0; i < toks.length; i++) {
+      if (toks[i].kind === 'W' && /^[aAI]$/.test(toks[i].text)) {
+        const prev = i >= 2 && toks[i - 1].kind === 'S' ? toks[i - 2].kind : null;
+        const next = i + 2 < toks.length && toks[i + 1].kind === 'S' ? toks[i + 2].kind : null;
+        if (prev !== 'O' && next !== 'O') toks[i].kind = 'X';
+      }
+    }
+
+    let out = '', i = 0;
+    while (i < toks.length) {
+      if (toks[i].kind === 'S' || toks[i].kind === 'X') { out += toks[i++].text; continue; }
+      let j = i, hasT = toks[i].kind === 'T';
+      while (j + 2 < toks.length && toks[j + 1].kind === 'S') {
+        const cur = toks[j], nxt = toks[j + 2];
+        if (nxt.kind === 'X' || nxt.kind === 'S') break;
+        if (cur.text.endsWith(',') && nxt.kind !== 'T') break;
+        if (/\\text\{[^{}]*\}[)\],.;:]*$/.test(cur.text) && nxt.text.startsWith('(')) break;
+        if (cur.kind !== 'O' && nxt.kind === 'W' && nxt.text.startsWith('(')) break;
+        j += 2;
+        if (nxt.kind === 'T') hasT = true;
+      }
+      if (!hasT) {
+        for (let k = i; k <= j; k++) out += toks[k].text;
+        i = j + 1; continue;
+      }
+
+      let s = '';
+      for (let k = i; k <= j; k++) s += toks[k].text;
+      let lead = '', trail = '';
+
+      // Peel trailing sentence punctuation
+      const tm = s.match(/([,.;:]+)$/);
+      if (tm) { trail = tm[1] + trail; s = s.slice(0, -tm[1].length); }
+
+      // Balance outer parentheses
+      let open = 0, close = 0;
+      for (const ch of s) { if (ch === '(') open++; else if (ch === ')') close++; }
+      while (open > close && s.startsWith('(')) { lead += '('; s = s.slice(1); open--; }
+      while (close > open && s.endsWith(')')) { trail = ')' + trail; s = s.slice(0, -1); close--; }
+      while (s.startsWith('(') && s.endsWith(')') && isBalanced(s.slice(1, -1))) {
+        lead += '('; trail = ')' + trail; s = s.slice(1, -1);
+      }
+      const tm2 = s.match(/([,.;:]+)$/);
+      if (tm2) { trail = tm2[1] + trail; s = s.slice(0, -tm2[1].length); }
+
+      // Auto-brace multi-uppercase subscripts like E_QG,2 or c_EM
+      s = s.replace(/([A-Za-z])_([A-Z]{2,}(?:,\d+)?)/g, '$1_{$2}');
+      out += lead + '\\(' + s + '\\)' + trail;
+      i = j + 1;
+    }
+    return out;
+  }
+
+  function wrapNakedLatex(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let n;
+    while ((n = walker.nextNode())) {
+      if (!n.nodeValue || !/[\\^_]/.test(n.nodeValue)) continue;
+      if (n.parentElement && n.parentElement.closest('code, pre, script, style, mjx-container')) continue;
+      nodes.push(n);
+    }
+    const existing = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\])/g;
+    for (const node of nodes) {
+      const parts = node.nodeValue.split(existing);
+      node.nodeValue = parts.map((p, idx) => (idx % 2 === 1 ? p : wrapSegment(p))).join('');
+    }
+  }
+
+  window.MathJax = {
+    tex: {
+      inlineMath: [['$', '$'], ['\\(', '\\)']],
+      displayMath: [['$$', '$$'], ['\\[', '\\]']]
+    },
+    options: {
+      renderActions: {
+        findScript: [10, function (doc) {
+          for (const node of document.querySelectorAll('script[type^="math/tex"]')) {
+            const display = !!node.type.match(/; *mode=display/);
+            const math = new doc.options.MathItem(node.textContent, doc.inputJax[0], display);
+            const text = document.createTextNode('');
+            node.parentNode.replaceChild(text, node);
+            math.start = { node: text, delim: '', n: 0 };
+            math.end = { node: text, delim: '', n: 0 };
+            doc.math.push(math);
+          }
+        }, '']
+      }
+    },
+    startup: {
+      pageReady() {
+        const root = document.querySelector('.markdown-body') || document.body;
+        restoreUnderscores(root);
+        repairTables(root);
+        wrapNakedLatex(root);
+        return MathJax.startup.defaultPageReady();
+      }
+    }
+  };
+})();
 </script>
 <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<style>
+.markdown-body table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.markdown-body mjx-container {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+</style>
